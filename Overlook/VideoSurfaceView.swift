@@ -16,6 +16,12 @@ struct VideoSurfaceView: View {
     @Binding var selectedText: String
     @Binding var isShowingOCRResult: Bool
 
+    /// A Reconnect is in progress that the WebRTC manager does not know about yet.
+    let isReconnecting: Bool
+
+    /// When true, no input reaches the remote and dragging the video moves the window.
+    let isViewOnly: Bool
+
     let onReconnect: () -> Void
 
     @State private var ocrDragStart: CGPoint?
@@ -40,8 +46,10 @@ struct VideoSurfaceView: View {
                 if let videoView = webRTCManager.videoView {
                     VideoViewRepresentable(
                         videoView: videoView,
+                        // OCR selection takes precedence over moving the window.
+                        isWindowDragEnabled: isViewOnly && !isOCRModeEnabled,
                         onMouseMove: { pointInView, deltaInView in
-                            guard !isOCRModeEnabled else { return }
+                            guard !isOCRModeEnabled, !isViewOnly else { return }
                             inputManager.handleVideoMouseMove(
                                 pointInView: pointInView,
                                 deltaInView: deltaInView,
@@ -50,7 +58,7 @@ struct VideoSurfaceView: View {
                             )
                         },
                         onMouseButton: { button, isDown, pointInView in
-                            guard !isOCRModeEnabled else { return }
+                            guard !isOCRModeEnabled, !isViewOnly else { return }
                             inputManager.handleVideoMouseButton(
                                 button: button,
                                 isDown: isDown,
@@ -60,11 +68,31 @@ struct VideoSurfaceView: View {
                             )
                         },
                         onScrollWheel: { deltaX, deltaY in
-                            guard !isOCRModeEnabled else { return }
+                            guard !isOCRModeEnabled, !isViewOnly else { return }
                             inputManager.handleVideoMouseScroll(deltaX: deltaX, deltaY: deltaY)
                         }
                     )
                         .frame(width: geometry.size.width, height: geometry.size.height)
+                } else if let failure = webRTCManager.connectFailureMessage {
+                    VStack(spacing: 10) {
+                        Text("Video Connection Failed")
+                            .font(.headline)
+
+                        Text(failure)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
+
+                        Button("Reconnect") {
+                            onReconnect()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(14)
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .padding()
                 } else {
                     Text("No Video Stream")
                         .foregroundColor(.white)
@@ -113,9 +141,10 @@ struct VideoSurfaceView: View {
                         )
                 }
 
-                if webRTCManager.isConnecting || webRTCManager.isStreamStalled || (webRTCManager.hasEverConnectedToStream && !webRTCManager.isConnected) {
+                let isConnecting = webRTCManager.isConnecting || isReconnecting
+                if isConnecting || webRTCManager.isStreamStalled || (webRTCManager.hasEverConnectedToStream && !webRTCManager.isConnected) || inputManager.isGLKVMWebSocketLost {
                     VStack(spacing: 10) {
-                        Text(webRTCManager.isConnecting ? "Connecting…" : "Connection Lost")
+                        Text(isConnecting ? "Connecting…" : "Connection Lost")
                             .font(.headline)
 
                         if let reason = webRTCManager.lastDisconnectReason, !reason.isEmpty {
@@ -124,7 +153,13 @@ struct VideoSurfaceView: View {
                                 .foregroundColor(.secondary)
                         }
 
-                        if let age = webRTCManager.lastVideoFrameAgeSeconds, webRTCManager.isConnecting == false {
+                        if inputManager.isGLKVMWebSocketLost {
+                            Text("Keyboard and mouse connection lost")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+
+                        if let age = webRTCManager.lastVideoFrameAgeSeconds, isConnecting == false {
                             Text("Last video frame: \(age)s ago")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -134,7 +169,7 @@ struct VideoSurfaceView: View {
                             onReconnect()
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(webRTCManager.isConnecting)
+                        .disabled(isConnecting)
                     }
                     .padding(14)
                     .background(.ultraThinMaterial)
@@ -159,6 +194,8 @@ struct VideoSurfaceView: View {
     private func setOCRMode(_ enabled: Bool) {
         webRTCManager.setFrameCaptureEnabled(enabled)
         if enabled {
+            // OCR mode stops forwarding mouse events, so a button held now would never be released.
+            inputManager.releaseHeldInput()
             ocrRegionsTask?.cancel()
             ocrRegionsTask = Task { @MainActor in
                 while !Task.isCancelled && isOCRModeEnabled {
@@ -256,12 +293,14 @@ struct VideoSurfaceView: View {
 #if canImport(WebRTC)
 struct VideoViewRepresentable: NSViewRepresentable {
     let videoView: RTCMTLNSVideoView
+    let isWindowDragEnabled: Bool
     let onMouseMove: (CGPoint, CGSize) -> Void
     let onMouseButton: (MouseButton, Bool, CGPoint) -> Void
     let onScrollWheel: (CGFloat, CGFloat) -> Void
 
     func makeNSView(context: Context) -> TrackingContainerView {
         let container = TrackingContainerView()
+        container.isWindowDragEnabled = isWindowDragEnabled
         container.onMouseMove = onMouseMove
         container.onMouseButton = onMouseButton
         container.onScrollWheel = onScrollWheel
@@ -270,6 +309,7 @@ struct VideoViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: TrackingContainerView, context: Context) {
+        nsView.isWindowDragEnabled = isWindowDragEnabled
         nsView.onMouseMove = onMouseMove
         nsView.onMouseButton = onMouseButton
         nsView.onScrollWheel = onScrollWheel
@@ -278,6 +318,7 @@ struct VideoViewRepresentable: NSViewRepresentable {
 }
 
 final class TrackingContainerView: NSView {
+    var isWindowDragEnabled = false
     var onMouseMove: ((CGPoint, CGSize) -> Void)?
     var onMouseButton: ((MouseButton, Bool, CGPoint) -> Void)?
     var onScrollWheel: ((CGFloat, CGFloat) -> Void)?
@@ -299,6 +340,12 @@ final class TrackingContainerView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         self
+    }
+
+    /// Clicks on the video always go to the remote, also where the video lies under the
+    /// hidden title bar in clean view, instead of moving the window.
+    override var mouseDownCanMoveWindow: Bool {
+        false
     }
 
     override func viewDidMoveToWindow() {
@@ -353,6 +400,15 @@ final class TrackingContainerView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if isWindowDragEnabled, let window, !window.styleMask.contains(.fullScreen) {
+            // View-only mode: a drag moves the window, a plain click does nothing.
+            if window.isMovable {
+                window.performDrag(with: event)
+            } else {
+                moveWindowByHand(window)
+            }
+            return
+        }
         super.mouseDown(with: event)
         let p = convert(event.locationInWindow, from: nil)
         let flipped = CGPoint(x: p.x, y: bounds.height - p.y)
@@ -409,6 +465,21 @@ final class TrackingContainerView: NSView {
     override func scrollWheel(with event: NSEvent) {
         super.scrollWheel(with: event)
         onScrollWheel?(event.scrollingDeltaX, event.scrollingDeltaY)
+    }
+
+    /// Clean view makes the window non-movable, so that drags go to the remote. In view-only
+    /// mode nothing goes to the remote, so the window follows the drag here instead.
+    private func moveWindowByHand(_ window: NSWindow) {
+        let startMouse = NSEvent.mouseLocation
+        let startOrigin = window.frame.origin
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { event, stop in
+            guard let event, event.type == .leftMouseDragged else {
+                stop.pointee = true
+                return
+            }
+            let mouse = NSEvent.mouseLocation
+            window.setFrameOrigin(NSPoint(x: startOrigin.x + mouse.x - startMouse.x, y: startOrigin.y + mouse.y - startMouse.y))
+        }
     }
 
     private func emitMouseMove(with event: NSEvent) {

@@ -6,6 +6,8 @@ import SwiftUI
 
 extension Notification.Name {
     static let overlookToggleCopyMode = Notification.Name("overlook.toggleCopyMode")
+    /// Posted with the event's window as object when ⌃⌘C is pressed during keyboard capture.
+    static let overlookToggleCleanView = Notification.Name("overlook.toggleCleanView")
 }
 
 @MainActor
@@ -13,6 +15,7 @@ class InputManager: ObservableObject {
     private var webRTCManager: WebRTCManager?
     private var glkvmClient: GLKVMClient?
     private var glkvmWebSocketClient: GLKVMClient.WebSocketClient?
+    private var glkvmWebSocketWatchTask: Task<Void, Never>?
     private var keyEventMonitor: Any?
     private var mouseEventMonitor: Any?
     private var isCapturing = false
@@ -37,9 +40,33 @@ class InputManager: ObservableObject {
     private var activeCommandKeyCode: UInt16?
     private var commandKeySentToRemote: Bool = false
     private var suppressedKeyUps: Set<UInt16> = []
+
+    // Keys (in press order) and mouse buttons (with their press position) whose press has
+    // been sent to the remote and whose release has not. Used to release them when input
+    // can no longer reach us, e.g. on focus loss, capture stop or disconnect.
+    private var heldKeyCodes: [UInt16] = []
+    private var heldMouseButtons: [MouseButton: CGPoint] = [:]
+    private var heldInputReleaseCancellables: Set<AnyCancellable> = []
+    private var webRTCConnectionCancellable: AnyCancellable?
+
+    /// Keyboard layout for typing pasted text on the remote; `nil` uses the device's keymap.
+    private var pasteKeymap: String?
+    private var isPasteInProgress = false
+    /// The device answers a print request only after typing it (about 80 characters per second)
+    /// and cancels typing if the request times out, so long pastes are sent in chunks.
+    private static let pasteChunkLength = 500
     
+    /// Set when the device WebSocket closed on its own, e.g. because kvmd restarted. Keyboard and
+    /// mouse input cannot reach the device until the socket is rebuilt.
+    @Published private(set) var isGLKVMWebSocketLost = false
     @Published var isKeyboardCaptureEnabled = false
+    /// View-only gate: while set, keyboard and mouse capture cannot start, so no input
+    /// reaches the remote, whichever path tries to start capture.
+    @Published private(set) var isViewOnly = false
     @Published var isMouseCaptureEnabled = false
+    /// Set once when a paste could not be delivered. The paste is never retried automatically.
+    @Published var pasteErrorMessage: String?
+    @Published private(set) var remoteKeyboardShortcuts = RemoteKeyboardShortcuts.load()
 
     enum TransportMode: String, CaseIterable {
         case webRTC
@@ -49,20 +76,56 @@ class InputManager: ObservableObject {
     @Published var transportMode: TransportMode = .glkvmWebSocket
     @Published private(set) var isGLKVMAbsoluteMouseMode = true
     
+    init() {
+        // Key and button releases that happen while another window or app is focused never
+        // reach Overlook, so release everything still held on the remote when focus leaves.
+        NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    _ = self?.releaseHeldInput()
+                }
+            }
+            .store(in: &heldInputReleaseCancellables)
+    }
+
     func setup(with webRTCManager: WebRTCManager) {
         self.webRTCManager = webRTCManager
+        // A lost or restarted stream may swallow releases (the video view is torn down).
+        webRTCConnectionCancellable = webRTCManager.$isConnected
+            .removeDuplicates()
+            .filter { !$0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    _ = self?.releaseHeldInput()
+                }
+            }
     }
 
     func setGLKVMClient(_ client: GLKVMClient?) {
+        let isNewClient = client !== glkvmClient
+        let isSameDevice = Self.isSameDevice(client, glkvmClient)
         mouseModeRefreshTask?.cancel()
         mouseModeRefreshTask = nil
         glkvmClient = client
+        if isNewClient, !isSameDevice {
+            // Every session starts in Control mode: on disconnect (no client) and on a connect
+            // to another device. A new client for the same device, such as a re-login from
+            // Reconnect, keeps view-only. Callers start capture after setting the client.
+            isViewOnly = false
+        }
         isGLKVMAbsoluteMouseMode = true
         pendingAbsoluteMouseMove = nil
         pendingRelativeMouseMove = nil
         if client == nil {
             disconnectGLKVMWebSocket()
             return
+        }
+        if isNewClient {
+            // The socket belongs to the previous client and its session.
+            disconnectGLKVMWebSocket()
         }
         Task { [weak self] in
             await self?.reconnectGLKVMWebSocketIfNeeded()
@@ -79,6 +142,16 @@ class InputManager: ObservableObject {
                 // Keep the default absolute-mode behavior if settings cannot be loaded.
             }
         }
+    }
+
+    func setPasteKeymap(_ keymap: String?) {
+        pasteKeymap = keymap
+    }
+
+    /// Same host and port, so the new client continues the session with the same device.
+    private static func isSameDevice(_ a: GLKVMClient?, _ b: GLKVMClient?) -> Bool {
+        guard let a, let b else { return false }
+        return a.baseURL.host == b.baseURL.host && a.baseURL.port == b.baseURL.port
     }
 
     func setGLKVMAbsoluteMouseMode(_ isAbsolute: Bool) {
@@ -201,6 +274,9 @@ class InputManager: ObservableObject {
     }
 
     func setTransportMode(_ mode: TransportMode) {
+        if mode != transportMode {
+            releaseHeldInput()
+        }
         transportMode = mode
         switch mode {
         case .webRTC:
@@ -215,14 +291,93 @@ class InputManager: ObservableObject {
 
     func disconnectGLKVMWebSocket() {
         stopMouseMoveSender()
+        let release = releaseHeldInput()
         let ws = glkvmWebSocketClient
         glkvmWebSocketClient = nil
+        glkvmWebSocketWatchTask?.cancel()
+        glkvmWebSocketWatchTask = nil
+        isGLKVMWebSocketLost = false
         Task {
+            await release?.value
             await ws?.disconnect()
         }
     }
+
+    /// Sends a release for every key and mouse button still held on the remote, then
+    /// forgets them. If there is no transport anymore, the tracking is only cleared.
+    /// The returned task finishes once the releases were handed to the HID WebSocket.
+    @discardableResult
+    func releaseHeldInput() -> Task<Void, Never>? {
+        let keyCodes = Array(heldKeyCodes.reversed())
+        let buttons = heldMouseButtons
+        heldKeyCodes.removeAll()
+        heldMouseButtons.removeAll()
+        suppressedKeyUps.removeAll()
+
+        // Command stays pending: if it is still physically held, the next shortcut re-sends it.
+        pendingCommandKeyCode = activeCommandKeyCode ?? pendingCommandKeyCode
+        activeCommandKeyCode = nil
+        commandKeySentToRemote = false
+
+        guard !keyCodes.isEmpty || !buttons.isEmpty else { return nil }
+
+        if let ws = glkvmWebSocketClient {
+            let buttonNames = buttons.keys.compactMap { glkvmMouseButtonName($0) }
+            let keyNames = keyCodes.compactMap { glkvmKeyForMacKeyCode($0) }
+            return Task {
+                for button in buttonNames {
+                    try? await ws.sendHidMouseButton(button: button, state: false)
+                }
+                for key in keyNames {
+                    try? await ws.sendHidKey(key: key, state: false)
+                }
+            }
+        }
+
+        guard transportMode == .webRTC else { return nil }
+        let timestamp = CACurrentMediaTime()
+        for (button, position) in buttons {
+            sendMouseButtonEvent(
+                MouseButtonEvent(button: button, isDown: false, position: position, timestamp: timestamp),
+                tracked: false
+            )
+        }
+        for keyCode in keyCodes {
+            sendKeyEvent(
+                KeyEvent(keyCode: keyCode, isKeyDown: false, modifiers: [], timestamp: timestamp),
+                tracked: false
+            )
+        }
+        return nil
+    }
+
+    /// Records a key press or release sent to the remote. Returns false for the release of a
+    /// key whose press was never sent, which must not be forwarded.
+    @discardableResult
+    private func trackKey(_ keyCode: UInt16, isDown: Bool) -> Bool {
+        if isDown {
+            if !heldKeyCodes.contains(keyCode) {
+                heldKeyCodes.append(keyCode)
+            }
+            return true
+        }
+        guard let index = heldKeyCodes.firstIndex(of: keyCode) else { return false }
+        heldKeyCodes.remove(at: index)
+        return true
+    }
     
+    /// Entering view-only stops capture through the regular stop paths, which release held
+    /// keys and buttons. Leaving it only lifts the gate; the caller resumes capture.
+    func setViewOnly(_ viewOnly: Bool) {
+        guard isViewOnly != viewOnly else { return }
+        isViewOnly = viewOnly
+        if viewOnly {
+            stopFullInputCapture()
+        }
+    }
+
     func startKeyboardCapture() {
+        guard !isViewOnly else { return }
         guard keyEventMonitor == nil else {
             isCapturing = true
             isKeyboardCaptureEnabled = true
@@ -233,14 +388,18 @@ class InputManager: ObservableObject {
         isKeyboardCaptureEnabled = true
         
         keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            self?.handleKeyEvent(event)
-            guard let self, self.isKeyboardCaptureEnabled else { return event }
-            return nil
+            guard let self else { return event }
+            // Decide before handling: a local shortcut such as ⌘⇧M stops capture while it
+            // handles its own event, which must still be consumed and not reach the menu.
+            let wasCapturing = self.isKeyboardCaptureEnabled
+            self.handleKeyEvent(event)
+            return wasCapturing ? nil : event
         }
     }
     
     func stopKeyboardCapture() {
         isKeyboardCaptureEnabled = false
+        releaseHeldInput()
         
         if let monitor = keyEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -253,12 +412,14 @@ class InputManager: ObservableObject {
     }
     
     func startMouseCapture() {
+        guard !isViewOnly else { return }
         isCapturing = true
         isMouseCaptureEnabled = true
     }
     
     func stopMouseCapture() {
         isMouseCaptureEnabled = false
+        releaseHeldInput()
         
         if let monitor = mouseEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -281,20 +442,56 @@ class InputManager: ObservableObject {
 
             if !isKeyDown, suppressedKeyUps.contains(keyCode) {
                 suppressedKeyUps.remove(keyCode)
+                // Still forward the release if an earlier press of this key reached the remote.
+                if !heldKeyCodes.contains(keyCode) {
+                    return
+                }
+            }
+
+            // Auto-repeat of a key whose press was handled locally stays local. A new press
+            // means an earlier local release was missed, so its release is forwarded again.
+            if isKeyDown, suppressedKeyUps.contains(keyCode) {
+                if event.isARepeat {
+                    return
+                }
+                suppressedKeyUps.remove(keyCode)
+            }
+
+            // ⌘⇧M during capture always enters view-only mode, so the gate closes here
+            // directly; leaving it goes through the View menu, where capture is off. It is
+            // matched before the remote keyboard actions, so none of them can shadow it.
+            if isKeyDown, isViewOnlyShortcut(event) {
+                // Holding the shortcut must not flip the mode back and forth.
+                guard !event.isARepeat else { return }
+                // Capture stops before the key-up arrives, so the key-up is not suppressed.
+                // Modifiers already forwarded are released with the other held keys.
+                prepareForLocalCommandShortcut()
+                setViewOnly(true)
+                return
+            }
+
+            if isKeyDown, !event.isARepeat,
+               let action = remoteKeyboardShortcuts.action(forKeyCode: keyCode, modifiers: modifiers),
+               isRemoteKeyboardActionAvailable(action) {
+                suppressedKeyUps.insert(keyCode)
+                performRemoteKeyboardAction(action)
                 return
             }
 
             if isKeyDown, modifiers.contains(.command) {
+                if keyCode == 8,
+                   modifiers.intersection([.command, .shift, .option, .control]) == [.command, .control] {
+                    // ⌃⌘C toggles clean view locally. Control was already forwarded as a
+                    // modifier press and is released normally when the user lets go of it.
+                    prepareForLocalCommandShortcut()
+                    suppressedKeyUps.insert(keyCode)
+                    NotificationCenter.default.post(name: .overlookToggleCleanView, object: event.window)
+                    return
+                }
                 if keyCode == 8 {
                     prepareForLocalCommandShortcut()
                     suppressedKeyUps.insert(keyCode)
                     NotificationCenter.default.post(name: .overlookToggleCopyMode, object: nil)
-                    return
-                }
-                if keyCode == 9 {
-                    prepareForLocalCommandShortcut()
-                    suppressedKeyUps.insert(keyCode)
-                    pasteClipboardToRemote()
                     return
                 }
 
@@ -307,6 +504,8 @@ class InputManager: ObservableObject {
                     activeCommandKeyCode = pending
                     pendingCommandKeyCode = nil
                     commandKeySentToRemote = true
+                    trackKey(pending, isDown: true)
+                    trackKey(keyCode, isDown: true)
 
                     Task {
                         try? await ws.sendHidKey(key: metaKey, state: true)
@@ -380,20 +579,91 @@ class InputManager: ObservableObject {
         }
     }
 
+    /// Matches ⌘⇧M by character, like the View Only menu item's key equivalent, so the
+    /// same key enters and leaves view-only mode on every keyboard layout. With Command held,
+    /// `characters` comes from the ASCII-capable layout for non-Latin input sources.
+    private func isViewOnlyShortcut(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift] else {
+            return false
+        }
+        return [event.characters, event.charactersIgnoringModifiers].contains { $0?.lowercased() == "m" }
+    }
+
     private func prepareForLocalCommandShortcut() {
-        if commandKeySentToRemote,
-           transportMode == .glkvmWebSocket,
-           let ws = glkvmWebSocketClient,
-           let code = activeCommandKeyCode,
-           let metaKey = glkvmKeyForMacKeyCode(code) {
-            Task {
-                try? await ws.sendHidKey(key: metaKey, state: false)
-            }
+        if commandKeySentToRemote, let code = activeCommandKeyCode {
+            sendKeyEvent(KeyEvent(keyCode: code, isKeyDown: false, modifiers: [], timestamp: CACurrentMediaTime()))
         }
 
         pendingCommandKeyCode = activeCommandKeyCode ?? pendingCommandKeyCode
         activeCommandKeyCode = nil
         commandKeySentToRemote = false
+    }
+
+    /// Saves and applies a new shortcut. Returns why it was rejected, or `nil` on success.
+    @discardableResult
+    func setRemoteKeyboardShortcut(_ shortcut: RemoteKeyboardShortcut?, for action: RemoteKeyboardAction) -> String? {
+        if let shortcut, let error = remoteKeyboardShortcuts.validationError(for: shortcut, action: action) {
+            return error
+        }
+        var updated = remoteKeyboardShortcuts
+        updated.set(shortcut, for: action)
+        updated.save()
+        remoteKeyboardShortcuts = updated
+        return nil
+    }
+
+    /// Key actions are sent over the GLKVM HID WebSocket only; with the WebRTC transport their
+    /// shortcuts are not matched and the keys are forwarded as usual. Paste works with both.
+    func isRemoteKeyboardActionAvailable(_ action: RemoteKeyboardAction) -> Bool {
+        action.remoteKeys.isEmpty || transportMode == .glkvmWebSocket
+    }
+
+    private static let shiftControlOptionKeyCodes: Set<UInt16> = [56, 60, 59, 62, 58, 61]
+
+    private func performRemoteKeyboardAction(_ action: RemoteKeyboardAction) {
+        // The shortcut's modifiers may already be held on the remote (Command first, then the
+        // others in reverse press order). Release them before the action, so that the remote
+        // only receives the action itself and their later local release is not sent again.
+        var heldModifiers: [UInt16] = []
+        if commandKeySentToRemote, let code = activeCommandKeyCode {
+            heldModifiers.append(code)
+        }
+        heldModifiers += heldKeyCodes.filter { Self.shiftControlOptionKeyCodes.contains($0) }.reversed()
+        pendingCommandKeyCode = activeCommandKeyCode ?? pendingCommandKeyCode
+        activeCommandKeyCode = nil
+        commandKeySentToRemote = false
+
+        if transportMode == .glkvmWebSocket, let ws = glkvmWebSocketClient {
+            // Update the tracking now and send the releases and the action from one task, so
+            // that their order on the WebSocket is fixed.
+            for keyCode in heldModifiers {
+                trackKey(keyCode, isDown: false)
+            }
+            let releases = heldModifiers.compactMap { glkvmKeyForMacKeyCode($0) }
+            let actionKeys = action.remoteKeys
+            Task {
+                for key in releases {
+                    try? await ws.sendHidKey(key: key, state: false)
+                }
+                // Press the keys as one combination and always release all of them, even if
+                // a press could not be sent.
+                for key in actionKeys {
+                    try? await ws.sendHidKey(key: key, state: true)
+                }
+                for key in actionKeys.reversed() {
+                    try? await ws.sendHidKey(key: key, state: false)
+                }
+            }
+        } else {
+            let timestamp = CACurrentMediaTime()
+            for keyCode in heldModifiers {
+                sendKeyEvent(KeyEvent(keyCode: keyCode, isKeyDown: false, modifiers: [], timestamp: timestamp))
+            }
+        }
+
+        if action == .paste {
+            pasteClipboardToRemote()
+        }
     }
 
     private func clearPendingCommandKey() {
@@ -418,19 +688,79 @@ class InputManager: ObservableObject {
     }
 
     private func pasteClipboardToRemote() {
+        // Ignore further pastes while one is still being typed, so text is never sent twice.
+        guard !isPasteInProgress, pasteErrorMessage == nil else { return }
         guard let client = glkvmClient else { return }
         guard let text = NSPasteboard.general.string(forType: .string) else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.plainTextForRemotePaste(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        Task {
+        let configuredKeymap = pasteKeymap
+        isPasteInProgress = true
+        Task { [weak self] in
             do {
-                let keymap: String? = try? await client.getSystemConfig().keymap
-                try await client.hidPrint(text: trimmed, keymap: keymap)
+                let keymap: String?
+                if let configuredKeymap {
+                    keymap = configuredKeymap
+                } else {
+                    keymap = try? await client.getSystemConfig().keymap
+                }
+                // Sequential, one request per chunk; the first failure stops the paste.
+                // limit 0 disables kvmd's default 1024 character cut-off.
+                for chunk in Self.chunksForRemotePaste(trimmed, maxLength: Self.pasteChunkLength) {
+                    try await client.hidPrint(text: chunk, keymap: keymap, limit: 0)
+                }
             } catch {
+                // Deliberately not retried, and no later chunk is sent:
+                // part of the text may already have been typed remotely.
                 print("Paste to remote failed: \(error)")
+                self?.pasteErrorMessage = "The clipboard text could not be sent to the remote computer. Some of it may already have been typed, so it was not retried. Check the connection and the remote keyboard layout in Settings."
             }
+            self?.isPasteInProgress = false
         }
+    }
+
+    /// Splits text into consecutive chunks of at most `maxLength` characters (grapheme clusters,
+    /// so a cluster is never split). Where possible a boundary falls between two non-whitespace
+    /// characters, so no chunk starts or ends with a line break or space that could be trimmed.
+    private static func chunksForRemotePaste(_ text: String, maxLength: Int) -> [String] {
+        var chunks: [String] = []
+        var start = text.startIndex
+        while start < text.endIndex {
+            var end = text.index(start, offsetBy: maxLength, limitedBy: text.endIndex) ?? text.endIndex
+            if end < text.endIndex {
+                var candidate = end
+                while candidate > text.index(after: start) {
+                    let before = text[text.index(before: candidate)]
+                    if !before.isWhitespace, !text[candidate].isWhitespace {
+                        break
+                    }
+                    candidate = text.index(before: candidate)
+                }
+                if candidate > text.index(after: start) {
+                    end = candidate
+                }
+            }
+            chunks.append(String(text[start..<end]))
+            start = end
+        }
+        return chunks
+    }
+
+    /// Plain text with `\n` line breaks and no control characters other than newline and tab.
+    private static func plainTextForRemotePaste(_ text: String) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\n")
+            .replacingOccurrences(of: "\u{2029}", with: "\n")
+            .replacingOccurrences(of: "\u{85}", with: "\n")
+        var scalars = String.UnicodeScalarView()
+        for scalar in normalized.unicodeScalars
+        where scalar == "\n" || scalar == "\t" || scalar.properties.generalCategory != .control {
+            scalars.append(scalar)
+        }
+        return String(scalars)
     }
     
     private func handleMouseEvent(_ event: NSEvent) {
@@ -495,7 +825,11 @@ class InputManager: ObservableObject {
         }
     }
     
-    private func sendKeyEvent(_ event: KeyEvent) {
+    private func sendKeyEvent(_ event: KeyEvent, tracked: Bool = true) {
+        if tracked, !trackKey(event.keyCode, isDown: event.isKeyDown) {
+            return
+        }
+
         if transportMode == .glkvmWebSocket,
            let key = glkvmKeyForMacKeyCode(event.keyCode),
            let ws = glkvmWebSocketClient {
@@ -518,7 +852,15 @@ class InputManager: ObservableObject {
         webRTCManager?.sendInputEvent(inputEvent)
     }
     
-    private func sendMouseButtonEvent(_ event: MouseButtonEvent) {
+    private func sendMouseButtonEvent(_ event: MouseButtonEvent, tracked: Bool = true) {
+        if tracked {
+            if event.isDown {
+                heldMouseButtons[event.button] = event.position
+            } else if heldMouseButtons.removeValue(forKey: event.button) == nil {
+                return
+            }
+        }
+
         if transportMode == .glkvmWebSocket,
            let button = glkvmMouseButtonName(event.button),
            let ws = glkvmWebSocketClient {
@@ -709,6 +1051,15 @@ class InputManager: ObservableObject {
 
         mouseModeRefreshTask?.cancel()
         mouseModeRefreshTask = nil
+
+        glkvmWebSocketWatchTask?.cancel()
+        glkvmWebSocketWatchTask = nil
+    }
+
+    /// Replaces the device WebSocket with a new one, even if the current one still looks open.
+    func reconnectGLKVMWebSocket() async {
+        disconnectGLKVMWebSocket()
+        await reconnectGLKVMWebSocketIfNeeded()
     }
 
     private func reconnectGLKVMWebSocketIfNeeded() async {
@@ -720,9 +1071,27 @@ class InputManager: ObservableObject {
         }
 
         if glkvmWebSocketClient == nil {
-            let ws = try? client.makeWebSocketClient(stream: false)
+            // Ask for the stream: besides carrying input, this socket keeps the streamer running.
+            guard let ws = try? client.makeWebSocketClient(stream: true) else { return }
             glkvmWebSocketClient = ws
-            await ws?.connect()
+            isGLKVMWebSocketLost = false
+            watchGLKVMWebSocket(ws)
+            await ws.connect()
+        }
+    }
+
+    /// Notices when the device closes the socket or the connection fails.
+    private func watchGLKVMWebSocket(_ ws: GLKVMClient.WebSocketClient) {
+        glkvmWebSocketWatchTask?.cancel()
+        glkvmWebSocketWatchTask = Task { [weak self] in
+            for await _ in ws.events {}
+            guard !Task.isCancelled, let self, self.glkvmWebSocketClient === ws else { return }
+            self.glkvmWebSocketWatchTask = nil
+            self.stopMouseMoveSender()
+            self.glkvmWebSocketClient = nil
+            // Nothing can be released through a closed socket; this only clears the tracking.
+            self.releaseHeldInput()
+            self.isGLKVMWebSocketLost = true
         }
     }
 
